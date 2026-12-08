@@ -54,7 +54,7 @@ on:
         default: 'github-actions[bot]@users.noreply.github.com'
         type: string
       runs-on:
-        description: 'Single runner label used by every job. The runner must provide `git` and `jq`.'
+        description: 'Single runner label used by every job. The runner must provide `git`, `jq` and the GitHub CLI `gh`.'
         required: false
         default: 'ubuntu-latest'
         type: string

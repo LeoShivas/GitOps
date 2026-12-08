@@ -159,7 +159,7 @@ All inputs are optional.
 | `feature-prefixes` | string | `feat/ fix/ docs/ style/ refactor/ perf/ test/ build/ ci/ chore/ revert/` | Whitespace separated branch name prefixes rebased onto the integration branch. Matched literally. |
 | `committer-name` | string | `github-actions[bot]` | Name used for the rebase commits. |
 | `committer-email` | string | `github-actions[bot]@users.noreply.github.com` | Email used for the rebase commits. |
-| `runs-on` | string | `ubuntu-latest` | A single runner label used by every job. The runner must provide `git` and `jq`. |
+| `runs-on` | string | `ubuntu-latest` | A single runner label used by every job. The runner must provide `git`, `jq` and the GitHub CLI `gh`. |
 | `job-timeout-minutes` | number | `30` | Timeout applied to every rebase job. The two detection jobs are fixed at 10 minutes. |
 
 ## Secrets
@@ -174,7 +174,7 @@ All inputs are optional.
 * **This workflow force pushes your integration branch**, not only the prefixed branches. A force push restriction on `develop` will fail that job, and the cascade will not run.
 * Branch protection rules must allow force pushes from the identity behind the token in use, on every branch the workflow touches.
 * Detection runs on the remote branches, so a branch that only exists locally is ignored.
-* The runner must provide `git` and `jq`. Both are present on GitHub hosted Ubuntu runners.
+* The runner must provide `git`, `jq` and the GitHub CLI `gh`. All three are present on GitHub hosted Ubuntu runners.
 * A repository inside a GitHub organization needs its Actions policy set to allow reusable workflows from outside the organization, otherwise the `uses:` resolves to a permission error rather than to this workflow.
 
 ## Behaviour notes
