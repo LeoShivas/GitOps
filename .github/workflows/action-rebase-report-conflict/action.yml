@@ -1,0 +1,59 @@
+name: Report a rebase conflict on the pull request
+description: >-
+  Internal step of reusable-rebase-downstream-branches.yml, shared by its
+  `rebase` and `rebase-cascade` jobs. Posts one comment per branch tip on the
+  open pull request of the branch. Needs `pull-requests: write`.
+inputs:
+  branch:
+    description: 'Branch whose rebase conflicted, checked out at its tip.'
+    required: true
+  base-branch:
+    description: 'Branch it was rebased onto.'
+    required: true
+runs:
+  using: composite
+  steps:
+  - id: report
+    shell: bash
+    env:
+      BRANCH: ${{ inputs.branch }}
+      BASE_BRANCH: ${{ inputs.base-branch }}
+      GH_TOKEN: ${{ github.token }}
+    run: |
+      set -euo pipefail
+      TIP=$(git rev-parse HEAD)
+      echo "::warning::Rebase of $BRANCH onto $BASE_BRANCH stopped on a conflict. The branch was left untouched, a manual rebase is required."
+      printf '%s\n' "Rebase of \`$BRANCH\` onto \`$BASE_BRANCH\` stopped on a conflict, the branch was left untouched." >> "$GITHUB_STEP_SUMMARY"
+
+      PULL=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f "head=$GITHUB_REPOSITORY_OWNER:$BRANCH" -F per_page=100 \
+        | jq -r --arg b "$BRANCH" --arg repo "$GITHUB_REPOSITORY" 'map(select(.head.ref == $b and .head.repo.full_name == $repo)) | first | .number // empty')
+      if [ -z "$PULL" ]; then
+        echo "::notice::$BRANCH has no open pull request, the conflict is reported in this run only."
+        exit 0
+      fi
+
+      # One comment per branch tip, whichever job saw the conflict: later
+      # pushes on the base branch do not repeat it, a new commit on the
+      # branch that still conflicts does.
+      MARKER="<!-- rebase-downstream-branches:conflict:$TIP -->"
+      REPORTED=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PULL/comments?per_page=100" \
+        | jq -s --arg m "$MARKER" 'add // [] | any((.body // "") | contains($m))')
+      if [ "$REPORTED" = true ]; then
+        echo "::notice::Pull request #$PULL was already told about this conflict at ${TIP:0:7}."
+        exit 0
+      fi
+      RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+      BODY=$(printf '%s\n' \
+        "The automatic rebase of \`$BRANCH\` onto \`$BASE_BRANCH\` stopped on a conflict, so the branch was left untouched. Rebase it by hand:" \
+        "" \
+        '```sh' \
+        "git fetch origin" \
+        "git rebase origin/$BASE_BRANCH" \
+        "git push --force-with-lease" \
+        '```' \
+        "" \
+        "This message is posted once per branch tip (\`${TIP:0:7}\`): later pushes on \`$BASE_BRANCH\` will not repeat it until the branch changes. [Workflow run]($RUN_URL)" \
+        "" \
+        "$MARKER")
+      gh api "repos/$GITHUB_REPOSITORY/issues/$PULL/comments" -f "body=$BODY" > /dev/null
+      echo "::notice::Conflict reported on pull request #$PULL."

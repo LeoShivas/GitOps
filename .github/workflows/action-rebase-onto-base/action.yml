@@ -1,0 +1,50 @@
+name: Rebase a branch onto its base
+description: >-
+  Internal step of reusable-rebase-downstream-branches.yml, shared by its
+  `rebase` and `rebase-cascade` jobs. Expects the branch checked out with its
+  full history and a configured committer. Pushes nothing.
+inputs:
+  branch:
+    description: 'Branch being rebased, checked out in the workspace.'
+    required: true
+  base-branch:
+    description: 'Branch to rebase onto.'
+    required: true
+outputs:
+  skipped:
+    description: '`true` when the branch holds no commit of its own on top of the base.'
+    value: ${{ steps.rebase.outputs.skipped }}
+  conflict:
+    description: '`true` when the rebase stopped on a conflict and was aborted.'
+    value: ${{ steps.rebase.outputs.conflict }}
+runs:
+  using: composite
+  steps:
+  - id: rebase
+    shell: bash
+    env:
+      BRANCH: ${{ inputs.branch }}
+      BASE_BRANCH: ${{ inputs.base-branch }}
+    run: |
+      set -euo pipefail
+      git fetch origin "$BASE_BRANCH"
+      # An already merged branch is an ancestor of the base, and `git rebase`
+      # would fast forward it onto the base tip and force push it, silently
+      # turning a stale branch into a moving copy of the base.
+      if git merge-base --is-ancestor HEAD "origin/$BASE_BRANCH"; then
+        echo "::notice::$BRANCH holds no commit of its own on top of $BASE_BRANCH, left untouched."
+        echo "skipped=true" >> "$GITHUB_OUTPUT"
+        exit 0
+      fi
+      # A conflict is work for a human, not a failure of the run: abort,
+      # leave the branch as it was and let the caller report it. Any other
+      # failure of `git rebase` still fails the step.
+      if git rebase "origin/$BASE_BRANCH"; then
+        exit 0
+      fi
+      if [ -d "$(git rev-parse --git-path rebase-merge)" ] || [ -d "$(git rev-parse --git-path rebase-apply)" ]; then
+        git rebase --abort
+        echo "conflict=true" >> "$GITHUB_OUTPUT"
+        exit 0
+      fi
+      exit 1

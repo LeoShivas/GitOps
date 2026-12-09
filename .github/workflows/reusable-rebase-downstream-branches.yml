@@ -54,7 +54,7 @@ on:
         default: 'github-actions[bot]@users.noreply.github.com'
         type: string
       runs-on:
-        description: 'Single runner label used by every job. The runner must provide `git`, `jq` and the GitHub CLI `gh`.'
+        description: 'Single runner label used by every job. The runner must provide `git`, `jq`, the GitHub CLI `gh` and Actions runner 2.336.0 or later.'
         required: false
         default: 'ubuntu-latest'
         type: string
@@ -168,42 +168,9 @@ jobs:
         echo "Branches to rebase onto $BASE_BRANCH: $BRANCHES"
     - name: Drop branches whose pull request is closed
       id: filter
-      env:
-        BRANCHES: ${{ steps.detect.outputs.branches }}
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        set -euo pipefail
-
-        # A branch whose pull requests are all closed, the last one at the
-        # current branch tip, is finished work nobody deleted: rebasing it would
-        # only conflict again on every push. A branch without any pull request
-        # is kept, and so is a branch reused since its pull request closed.
-        # `head=` is ignored by the API unless it is `owner:branch`, so the
-        # result is filtered on the head ref again.
-        KEPT='[]'
-        while IFS= read -r BRANCH; do
-          [ -n "$BRANCH" ] || continue
-          TIP=$(git rev-parse "refs/remotes/origin/$BRANCH")
-          if ! PULLS=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=all -f "head=$GITHUB_REPOSITORY_OWNER:$BRANCH" -F per_page=100); then
-            echo "::warning::Could not list the pull requests of $BRANCH, it is rebased anyway."
-            KEPT=$(jq -c --arg b "$BRANCH" '. + [$b]' <<< "$KEPT")
-            continue
-          fi
-          DROP=$(jq -r --arg b "$BRANCH" --arg repo "$GITHUB_REPOSITORY" --arg tip "$TIP" '
-            map(select(.head.ref == $b and .head.repo.full_name == $repo))
-            | if length > 0 and all(.state == "closed")
-              then (max_by(.closed_at).head.sha == $tip)
-              else false end
-          ' <<< "$PULLS")
-          if [ "$DROP" = true ]; then
-            echo "::notice::$BRANCH has no open pull request and its last one was closed at its current tip, left untouched."
-          else
-            KEPT=$(jq -c --arg b "$BRANCH" '. + [$b]' <<< "$KEPT")
-          fi
-        done < <(jq -r '.[]' <<< "$BRANCHES")
-
-        echo "branches=$KEPT" >> "$GITHUB_OUTPUT"
-        echo "Branches kept: $KEPT"
+      uses: $/.github/workflows/action-rebase-drop-closed-pr-branches
+      with:
+        branches: ${{ steps.detect.outputs.branches }}
 
   rebase:
     name: "Rebase ${{ matrix.branch }} onto ${{ needs.detect.outputs.base-branch }}"
@@ -235,32 +202,10 @@ jobs:
         git config user.email "$COMMITTER_EMAIL"
     - name: Rebase onto ${{ needs.detect.outputs.base-branch }}
       id: rebase
-      env:
-        BRANCH: ${{ matrix.branch }}
-        BASE_BRANCH: ${{ needs.detect.outputs.base-branch }}
-      run: |
-        set -euo pipefail
-        git fetch origin "$BASE_BRANCH"
-        # An already merged branch is an ancestor of the base, and `git rebase`
-        # would fast forward it onto the base tip and force push it, silently
-        # turning a stale branch into a moving copy of the base.
-        if git merge-base --is-ancestor HEAD "origin/$BASE_BRANCH"; then
-          echo "::notice::$BRANCH holds no commit of its own on top of $BASE_BRANCH, left untouched."
-          echo "skipped=true" >> "$GITHUB_OUTPUT"
-          exit 0
-        fi
-        # A conflict is work for a human, not a failure of the run: abort,
-        # leave the branch as it was and let the next step report it. Any
-        # other failure of `git rebase` still fails the job.
-        if git rebase "origin/$BASE_BRANCH"; then
-          exit 0
-        fi
-        if [ -d "$(git rev-parse --git-path rebase-merge)" ] || [ -d "$(git rev-parse --git-path rebase-apply)" ]; then
-          git rebase --abort
-          echo "conflict=true" >> "$GITHUB_OUTPUT"
-          exit 0
-        fi
-        exit 1
+      uses: $/.github/workflows/action-rebase-onto-base
+      with:
+        branch: ${{ matrix.branch }}
+        base-branch: ${{ needs.detect.outputs.base-branch }}
     - name: Push ${{ matrix.branch }}
       id: push
       if: steps.rebase.outputs.skipped != 'true' && steps.rebase.outputs.conflict != 'true'
@@ -272,46 +217,10 @@ jobs:
     - name: Report rebase conflict
       id: report-conflict
       if: steps.rebase.outputs.conflict == 'true'
-      env:
-        BRANCH: ${{ matrix.branch }}
-        BASE_BRANCH: ${{ needs.detect.outputs.base-branch }}
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        set -euo pipefail
-        TIP=$(git rev-parse HEAD)
-        echo "::warning::Rebase of $BRANCH onto $BASE_BRANCH stopped on a conflict. The branch was left untouched, a manual rebase is required."
-        printf '%s\n' "Rebase of \`$BRANCH\` onto \`$BASE_BRANCH\` stopped on a conflict, the branch was left untouched." >> "$GITHUB_STEP_SUMMARY"
-
-        PULL=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f "head=$GITHUB_REPOSITORY_OWNER:$BRANCH" -F per_page=100 \
-          | jq -r --arg b "$BRANCH" --arg repo "$GITHUB_REPOSITORY" 'map(select(.head.ref == $b and .head.repo.full_name == $repo)) | first | .number // empty')
-        if [ -z "$PULL" ]; then
-          echo "::notice::$BRANCH has no open pull request, the conflict is reported in this run only."
-          exit 0
-        fi
-
-        # One comment per branch tip: later pushes on the base branch do not
-        # repeat it, a new commit on the branch that still conflicts does.
-        MARKER="<!-- rebase-downstream-branches:conflict:$TIP -->"
-        if gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PULL/comments?per_page=100" \
-          | jq -s --arg m "$MARKER" 'add // [] | any((.body // "") | contains($m))' | grep -qx true; then
-          echo "::notice::Pull request #$PULL was already told about this conflict at ${TIP:0:7}."
-          exit 0
-        fi
-        RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-        BODY=$(printf '%s\n' \
-          "The automatic rebase of \`$BRANCH\` onto \`$BASE_BRANCH\` stopped on a conflict, so the branch was left untouched. Rebase it by hand:" \
-          "" \
-          '```sh' \
-          "git fetch origin" \
-          "git rebase origin/$BASE_BRANCH" \
-          "git push --force-with-lease" \
-          '```' \
-          "" \
-          "This message is posted once per branch tip (\`${TIP:0:7}\`): later pushes on \`$BASE_BRANCH\` will not repeat it until the branch changes. [Workflow run]($RUN_URL)" \
-          "" \
-          "$MARKER")
-        gh api "repos/$GITHUB_REPOSITORY/issues/$PULL/comments" -f "body=$BODY" > /dev/null
-        echo "::notice::Conflict reported on pull request #$PULL."
+      uses: $/.github/workflows/action-rebase-report-conflict
+      with:
+        branch: ${{ matrix.branch }}
+        base-branch: ${{ needs.detect.outputs.base-branch }}
     - name: Report rebase failure
       if: failure() && steps.rebase.outcome == 'failure'
       env:
@@ -450,37 +359,9 @@ jobs:
         echo "Cascade, branches to rebase onto $INTEGRATION_BRANCH: $BRANCHES"
     - name: Drop branches whose pull request is closed
       id: filter
-      env:
-        BRANCHES: ${{ steps.detect.outputs.branches }}
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        set -euo pipefail
-
-        # Same filter as the `detect` job, see the comment there.
-        KEPT='[]'
-        while IFS= read -r BRANCH; do
-          [ -n "$BRANCH" ] || continue
-          TIP=$(git rev-parse "refs/remotes/origin/$BRANCH")
-          if ! PULLS=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=all -f "head=$GITHUB_REPOSITORY_OWNER:$BRANCH" -F per_page=100); then
-            echo "::warning::Could not list the pull requests of $BRANCH, it is rebased anyway."
-            KEPT=$(jq -c --arg b "$BRANCH" '. + [$b]' <<< "$KEPT")
-            continue
-          fi
-          DROP=$(jq -r --arg b "$BRANCH" --arg repo "$GITHUB_REPOSITORY" --arg tip "$TIP" '
-            map(select(.head.ref == $b and .head.repo.full_name == $repo))
-            | if length > 0 and all(.state == "closed")
-              then (max_by(.closed_at).head.sha == $tip)
-              else false end
-          ' <<< "$PULLS")
-          if [ "$DROP" = true ]; then
-            echo "::notice::$BRANCH has no open pull request and its last one was closed at its current tip, left untouched."
-          else
-            KEPT=$(jq -c --arg b "$BRANCH" '. + [$b]' <<< "$KEPT")
-          fi
-        done < <(jq -r '.[]' <<< "$BRANCHES")
-
-        echo "branches=$KEPT" >> "$GITHUB_OUTPUT"
-        echo "Cascade, branches kept: $KEPT"
+      uses: $/.github/workflows/action-rebase-drop-closed-pr-branches
+      with:
+        branches: ${{ steps.detect.outputs.branches }}
 
   rebase-cascade:
     name: "Cascade: rebase ${{ matrix.branch }} onto ${{ inputs.integration-branch }}"
@@ -512,27 +393,10 @@ jobs:
         git config user.email "$COMMITTER_EMAIL"
     - name: Rebase onto ${{ inputs.integration-branch }}
       id: rebase
-      env:
-        BRANCH: ${{ matrix.branch }}
-        BASE_BRANCH: ${{ inputs.integration-branch }}
-      run: |
-        set -euo pipefail
-        git fetch origin "$BASE_BRANCH"
-        if git merge-base --is-ancestor HEAD "origin/$BASE_BRANCH"; then
-          echo "::notice::$BRANCH holds no commit of its own on top of $BASE_BRANCH, left untouched."
-          echo "skipped=true" >> "$GITHUB_OUTPUT"
-          exit 0
-        fi
-        # Same conflict handling as the `rebase` job, see the comment there.
-        if git rebase "origin/$BASE_BRANCH"; then
-          exit 0
-        fi
-        if [ -d "$(git rev-parse --git-path rebase-merge)" ] || [ -d "$(git rev-parse --git-path rebase-apply)" ]; then
-          git rebase --abort
-          echo "conflict=true" >> "$GITHUB_OUTPUT"
-          exit 0
-        fi
-        exit 1
+      uses: $/.github/workflows/action-rebase-onto-base
+      with:
+        branch: ${{ matrix.branch }}
+        base-branch: ${{ inputs.integration-branch }}
     - name: Push ${{ matrix.branch }}
       id: push
       if: steps.rebase.outputs.skipped != 'true' && steps.rebase.outputs.conflict != 'true'
@@ -544,46 +408,10 @@ jobs:
     - name: Report rebase conflict
       id: report-conflict
       if: steps.rebase.outputs.conflict == 'true'
-      env:
-        BRANCH: ${{ matrix.branch }}
-        BASE_BRANCH: ${{ inputs.integration-branch }}
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        set -euo pipefail
-        TIP=$(git rev-parse HEAD)
-        echo "::warning::Cascade rebase of $BRANCH onto $BASE_BRANCH stopped on a conflict. The branch was left untouched, a manual rebase is required."
-        printf '%s\n' "Cascade rebase of \`$BRANCH\` onto \`$BASE_BRANCH\` stopped on a conflict, the branch was left untouched." >> "$GITHUB_STEP_SUMMARY"
-
-        PULL=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f "head=$GITHUB_REPOSITORY_OWNER:$BRANCH" -F per_page=100 \
-          | jq -r --arg b "$BRANCH" --arg repo "$GITHUB_REPOSITORY" 'map(select(.head.ref == $b and .head.repo.full_name == $repo)) | first | .number // empty')
-        if [ -z "$PULL" ]; then
-          echo "::notice::$BRANCH has no open pull request, the conflict is reported in this run only."
-          exit 0
-        fi
-
-        # Same marker as the `rebase` job: a conflict already reported on this
-        # branch tip by either job is not reported twice.
-        MARKER="<!-- rebase-downstream-branches:conflict:$TIP -->"
-        if gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PULL/comments?per_page=100" \
-          | jq -s --arg m "$MARKER" 'add // [] | any((.body // "") | contains($m))' | grep -qx true; then
-          echo "::notice::Pull request #$PULL was already told about this conflict at ${TIP:0:7}."
-          exit 0
-        fi
-        RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-        BODY=$(printf '%s\n' \
-          "The automatic rebase of \`$BRANCH\` onto \`$BASE_BRANCH\` stopped on a conflict, so the branch was left untouched. Rebase it by hand:" \
-          "" \
-          '```sh' \
-          "git fetch origin" \
-          "git rebase origin/$BASE_BRANCH" \
-          "git push --force-with-lease" \
-          '```' \
-          "" \
-          "This message is posted once per branch tip (\`${TIP:0:7}\`): later pushes on \`$BASE_BRANCH\` will not repeat it until the branch changes. [Workflow run]($RUN_URL)" \
-          "" \
-          "$MARKER")
-        gh api "repos/$GITHUB_REPOSITORY/issues/$PULL/comments" -f "body=$BODY" > /dev/null
-        echo "::notice::Conflict reported on pull request #$PULL."
+      uses: $/.github/workflows/action-rebase-report-conflict
+      with:
+        branch: ${{ matrix.branch }}
+        base-branch: ${{ inputs.integration-branch }}
     - name: Report rebase failure
       if: failure() && steps.rebase.outcome == 'failure'
       env:

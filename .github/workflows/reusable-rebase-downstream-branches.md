@@ -33,6 +33,8 @@ flowchart TD
 
 Each branch is rebased in its own matrix job with `fail-fast` disabled, so one branch cannot stop its siblings.
 
+The steps shared by both tiers (dropping branches whose pull request is closed, rebasing a branch, reporting a conflict) live in three composite actions next to the workflow, `action-rebase-*/action.yml`. The workflow calls them with the `$/` self repository syntax, which resolves to this repository at the commit the caller runs, so a caller pinned on a tag or a SHA runs the matching actions and checks nothing out for them.
+
 ### What happens to a branch
 
 1. A branch that holds no commit of its own on top of the base is **left untouched**. Without this guard `git rebase` would fast forward it onto the base tip and force push it, silently turning a merged or empty branch into a moving copy of the base branch. The integration branch is the exception: when it holds no commit of its own, it was not merged, it was left behind, typically by a hotfix landing on the production branch while it held nothing new. It is **fast forwarded** to the production branch and pushed, so the hotfix reaches it and, through the cascade, the feature branches. When it already sits at the production branch tip, nothing is pushed.
@@ -159,7 +161,7 @@ All inputs are optional.
 | `feature-prefixes` | string | `feat/ fix/ docs/ style/ refactor/ perf/ test/ build/ ci/ chore/ revert/` | Whitespace separated branch name prefixes rebased onto the integration branch. Matched literally. |
 | `committer-name` | string | `github-actions[bot]` | Name used for the rebase commits. |
 | `committer-email` | string | `github-actions[bot]@users.noreply.github.com` | Email used for the rebase commits. |
-| `runs-on` | string | `ubuntu-latest` | A single runner label used by every job. The runner must provide `git`, `jq` and the GitHub CLI `gh`. |
+| `runs-on` | string | `ubuntu-latest` | A single runner label used by every job. The runner must provide `git`, `jq` and the GitHub CLI `gh`, see [Requirements](#requirements-on-the-calling-repository). |
 | `job-timeout-minutes` | number | `30` | Timeout applied to every rebase job. The two detection jobs are fixed at 10 minutes. |
 
 ## Secrets
@@ -174,7 +176,7 @@ All inputs are optional.
 * **This workflow force pushes your integration branch**, not only the prefixed branches. A force push restriction on `develop` will fail that job, and the cascade will not run.
 * Branch protection rules must allow force pushes from the identity behind the token in use, on every branch the workflow touches.
 * Detection runs on the remote branches, so a branch that only exists locally is ignored.
-* The runner must provide `git`, `jq` and the GitHub CLI `gh`. All three are present on GitHub hosted Ubuntu runners.
+* The runner must provide `git`, `jq` and the GitHub CLI `gh`, and run version 2.336.0 or later of the Actions runner, the first one to resolve `$/` action references. GitHub hosted Ubuntu runners meet all of this.
 * A repository inside a GitHub organization needs its Actions policy set to allow reusable workflows from outside the organization, otherwise the `uses:` resolves to a permission error rather than to this workflow.
 
 ## Behaviour notes
