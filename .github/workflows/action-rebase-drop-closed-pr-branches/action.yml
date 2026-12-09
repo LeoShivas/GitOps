@@ -1,0 +1,53 @@
+name: Drop branches whose pull request is closed
+description: >-
+  Internal step of reusable-rebase-downstream-branches.yml, shared by its
+  `detect` and `detect-cascade` jobs. Needs `pull-requests: read`.
+inputs:
+  branches:
+    description: 'JSON array of the candidate branch names.'
+    required: true
+outputs:
+  branches:
+    description: 'JSON array of the branches to rebase.'
+    value: ${{ steps.filter.outputs.branches }}
+runs:
+  using: composite
+  steps:
+  - id: filter
+    shell: bash
+    env:
+      BRANCHES: ${{ inputs.branches }}
+      GH_TOKEN: ${{ github.token }}
+    run: |
+      set -euo pipefail
+
+      # A branch whose pull requests are all closed, the last one at the
+      # current branch tip, is finished work nobody deleted: rebasing it would
+      # only conflict again on every push. A branch without any pull request
+      # is kept, and so is a branch reused since its pull request closed.
+      # `head=` is ignored by the API unless it is `owner:branch`, so the
+      # result is filtered on the head ref again.
+      KEPT='[]'
+      while IFS= read -r BRANCH; do
+        [ -n "$BRANCH" ] || continue
+        TIP=$(git rev-parse "refs/remotes/origin/$BRANCH")
+        if ! PULLS=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=all -f "head=$GITHUB_REPOSITORY_OWNER:$BRANCH" -F per_page=100); then
+          echo "::warning::Could not list the pull requests of $BRANCH, it is rebased anyway."
+          KEPT=$(jq -c --arg b "$BRANCH" '. + [$b]' <<< "$KEPT")
+          continue
+        fi
+        DROP=$(jq -r --arg b "$BRANCH" --arg repo "$GITHUB_REPOSITORY" --arg tip "$TIP" '
+          map(select(.head.ref == $b and .head.repo.full_name == $repo))
+          | if length > 0 and all(.state == "closed")
+            then (max_by(.closed_at).head.sha == $tip)
+            else false end
+        ' <<< "$PULLS")
+        if [ "$DROP" = true ]; then
+          echo "::notice::$BRANCH has no open pull request and its last one was closed at its current tip, left untouched."
+        else
+          KEPT=$(jq -c --arg b "$BRANCH" '. + [$b]' <<< "$KEPT")
+        fi
+      done < <(jq -r '.[]' <<< "$BRANCHES")
+
+      echo "branches=$KEPT" >> "$GITHUB_OUTPUT"
+      echo "Branches kept: $KEPT"

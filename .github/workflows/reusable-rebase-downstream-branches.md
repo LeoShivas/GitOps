@@ -33,11 +33,19 @@ flowchart TD
 
 Each branch is rebased in its own matrix job with `fail-fast` disabled, so one branch cannot stop its siblings.
 
+The steps shared by both tiers (dropping branches whose pull request is closed, rebasing a branch, reporting a conflict) live in three composite actions next to the workflow, `action-rebase-*/action.yml`. The workflow calls them with the `$/` self repository syntax, which resolves to this repository at the commit the caller runs, so a caller pinned on a tag or a SHA runs the matching actions and checks nothing out for them.
+
 ### What happens to a branch
 
 1. A branch that holds no commit of its own on top of the base is **left untouched**. Without this guard `git rebase` would fast forward it onto the base tip and force push it, silently turning a merged or empty branch into a moving copy of the base branch. The integration branch is the exception: when it holds no commit of its own, it was not merged, it was left behind, typically by a hotfix landing on the production branch while it held nothing new. It is **fast forwarded** to the production branch and pushed, so the hotfix reaches it and, through the cascade, the feature branches. When it already sits at the production branch tip, nothing is pushed.
-2. A branch whose rebase ends in a conflict is left untouched on the remote and reported with a `::warning::`. Its matrix job is red, so the run is red.
+2. A branch whose rebase ends in a conflict is left untouched on the remote: the rebase is aborted and nothing is pushed. The conflict is reported with a `::warning::` and a line in the job summary, and **the job stays green**. A conflict is work for a human, not a failure of the run, and a red run on every push to the base branch only floods the repository owner with "Run failed" e-mails about a branch they already know about. When the branch has an open pull request, the workflow also posts **one comment** on it. The comment carries a hidden marker holding the branch tip, so later pushes on the base branch do not repeat it. A new commit on the branch that still conflicts gets a new comment. A failure of `git rebase` that is not a conflict still makes the job red. So does a conflict of the integration branch onto the production branch: the cascade cannot run, and no pull request is there to be told.
 3. Otherwise the branch is rebased and pushed with `--force-with-lease --force-if-includes`. The lease is taken against the remote-tracking ref written by the checkout of that same job, so a commit pushed to the branch during the run causes the push to be rejected rather than overwritten. A rejected push is reported separately from a conflict, so the warning never sends you to resolve a conflict that does not exist.
+
+### Branches whose pull request is closed
+
+A branch whose pull requests are all closed or merged, the most recent one closed at the current branch tip, is finished work that was not deleted. Both detection jobs drop it from the matrix with a `::notice::`, instead of rebasing it, and failing on it, on every push. This also covers a branch that is still on the remote for a few seconds after its pull request was squash merged: rebasing it would replay commits the base already holds in squashed form, and conflict.
+
+A branch is kept, and rebased as before, when it has no pull request at all, when one of its pull requests is open, when it received commits after its last pull request closed (a reused branch name), or when its pull requests cannot be listed. In that last case a `::warning::` says so.
 
 ### Branch matching
 
@@ -60,6 +68,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
 
 concurrency:
   group: rebase-${{ github.ref_name }}
@@ -67,10 +76,10 @@ concurrency:
 
 jobs:
   rebase:
-    uses: LeoShivas/GitOps/.github/workflows/reusable-rebase-downstream-branches.yml@v1
+    uses: LeoShivas/GitOps/.github/workflows/reusable-rebase-downstream-branches.yml@v2
 ```
 
-**The examples below show only the `jobs:` block that changes.** They all need the same `on:`, `permissions:` and `concurrency:` blocks as above. `permissions: contents: write` is not optional : a called workflow can only lower the permissions granted by its caller, never raise them, so the call fails outright when the caller runs with a read only token.
+**The examples below show only the `jobs:` block that changes.** They all need the same `on:`, `permissions:` and `concurrency:` blocks as above. Both permissions are mandatory : a called workflow can only lower the permissions granted by its caller, never raise them, so the call fails outright when the caller grants less. `contents: write` lets the workflow push the rebased branches, `pull-requests: write` lets it list pull requests and comment on them.
 
 ### Custom branch model
 
@@ -79,7 +88,7 @@ A repository using `master`, `staging` and a single `wip/` prefix :
 ```yaml
 jobs:
   rebase:
-    uses: LeoShivas/GitOps/.github/workflows/reusable-rebase-downstream-branches.yml@v1
+    uses: LeoShivas/GitOps/.github/workflows/reusable-rebase-downstream-branches.yml@v2
     with:
       production-branch: master
       integration-branch: staging
@@ -99,7 +108,7 @@ on:
 
 jobs:
   rebase:
-    uses: LeoShivas/GitOps/.github/workflows/reusable-rebase-downstream-branches.yml@v1
+    uses: LeoShivas/GitOps/.github/workflows/reusable-rebase-downstream-branches.yml@v2
     with:
       integration-branch: ''
       release-prefixes: 'feature/ fix/'
@@ -114,7 +123,7 @@ Pass a token of your own to opt out :
 ```yaml
 jobs:
   rebase:
-    uses: LeoShivas/GitOps/.github/workflows/reusable-rebase-downstream-branches.yml@v1
+    uses: LeoShivas/GitOps/.github/workflows/reusable-rebase-downstream-branches.yml@v2
     secrets:
       token: ${{ secrets.REBASE_PAT }}
 ```
@@ -134,7 +143,7 @@ on:
 
 jobs:
   rebase:
-    uses: LeoShivas/GitOps/.github/workflows/reusable-rebase-downstream-branches.yml@v1
+    uses: LeoShivas/GitOps/.github/workflows/reusable-rebase-downstream-branches.yml@v2
     with:
       base-branch: develop
 ```
@@ -152,7 +161,7 @@ All inputs are optional.
 | `feature-prefixes` | string | `feat/ fix/ docs/ style/ refactor/ perf/ test/ build/ ci/ chore/ revert/` | Whitespace separated branch name prefixes rebased onto the integration branch. Matched literally. |
 | `committer-name` | string | `github-actions[bot]` | Name used for the rebase commits. |
 | `committer-email` | string | `github-actions[bot]@users.noreply.github.com` | Email used for the rebase commits. |
-| `runs-on` | string | `ubuntu-latest` | A single runner label used by every job. The runner must provide `git` and `jq`. |
+| `runs-on` | string | `ubuntu-latest` | A single runner label used by every job. The runner must provide `git`, `jq` and the GitHub CLI `gh`, see [Requirements](#requirements-on-the-calling-repository). |
 | `job-timeout-minutes` | number | `30` | Timeout applied to every rebase job. The two detection jobs are fixed at 10 minutes. |
 
 ## Secrets
@@ -163,16 +172,17 @@ All inputs are optional.
 
 ## Requirements on the calling repository
 
-* The calling workflow must declare `permissions: contents: write`.
+* The calling workflow must declare `permissions: contents: write` and `pull-requests: write`.
 * **This workflow force pushes your integration branch**, not only the prefixed branches. A force push restriction on `develop` will fail that job, and the cascade will not run.
 * Branch protection rules must allow force pushes from the identity behind the token in use, on every branch the workflow touches.
 * Detection runs on the remote branches, so a branch that only exists locally is ignored.
-* The runner must provide `git` and `jq`. Both are present on GitHub hosted Ubuntu runners.
+* The runner must provide `git`, `jq` and the GitHub CLI `gh`, and run version 2.336.0 or later of the Actions runner, the first one to resolve `$/` action references. GitHub hosted Ubuntu runners meet all of this.
 * A repository inside a GitHub organization needs its Actions policy set to allow reusable workflows from outside the organization, otherwise the `uses:` resolves to a permission error rather than to this workflow.
 
 ## Behaviour notes
 
-* **Conflicts are not resolved.** The workflow does exactly what `git rebase` does, and gives up when `git rebase` gives up. The branch is left in the state it had before the run, and the job is red so the failure is visible.
+* **Conflicts are not resolved.** The workflow does exactly what `git rebase` does, and gives up when `git rebase` gives up. The branch is left in the state it had before the run, and the conflict is reported once on the open pull request, see [What happens to a branch](#what-happens-to-a-branch). A branch without an open pull request is only reported in the run, as a warning on a green job.
+* **Pull request comments are posted with `GITHUB_TOKEN`**, as `github-actions[bot]`, even when a custom `token` secret is passed for the pushes.
 * **Rebasing rewrites commits.** Commit signatures are dropped, so a repository requiring signed commits on feature branches will reject every push. Open pull requests get their approvals dismissed when "Dismiss stale pull request approvals" is on, and all their required checks re-run.
 * **Concurrency is the caller's responsibility.** The reusable workflow declares no concurrency group, so a repository calling several reusable workflows stays in control of its own grouping. The example above groups by `github.ref_name`, which serializes two pushes on the same branch while letting `main` and `develop` run in parallel.
 
@@ -189,7 +199,7 @@ All inputs are optional.
 * Branch names, prefixes and every other caller supplied value reach the shell through `env:` bindings, never through `${{ }}` interpolation inside a script body. Branch names are attacker influenceable and `git check-ref-format` accepts `$`, backticks, `;` and `|` in a ref name, so this is what keeps a branch named to look like shell code from executing.
 * `base-branch` is validated with `git check-ref-format` before use. It cannot smuggle a second line into `$GITHUB_OUTPUT` and take over the job matrix.
 * Prefixes are compared with `startswith`, never expanded as globs or as shell words.
-* The workflow declares `permissions: contents: read` by default and raises it to `contents: write` only on the three jobs that push. The two detection jobs also check out with `persist-credentials: false`, so no token is available in the jobs that do not need one.
+* The workflow declares `permissions: contents: read` by default and raises it to `contents: write` only on the three jobs that push. `pull-requests: write` is granted only to the two branch rebase jobs, which comment on conflicts. The two detection jobs get `pull-requests: read`, to skip branches whose pull request is closed, and check out with `persist-credentials: false`: their token is handed to `gh` alone, never left in the git configuration.
 * `runs-on` is an input, so a consumer can direct these jobs to a self-hosted runner. GitHub advises against self-hosted runners for public repositories, because a compromised job can persist on the machine.
 
 ## Versioning
@@ -197,7 +207,7 @@ All inputs are optional.
 Pin a tag :
 
 ```yaml
-uses: LeoShivas/GitOps/.github/workflows/reusable-rebase-downstream-branches.yml@v1
+uses: LeoShivas/GitOps/.github/workflows/reusable-rebase-downstream-branches.yml@v2
 ```
 
 For a hardened setup, pin the full commit SHA instead. A reusable workflow referenced by a mutable ref executes whatever this repository contains **at the time of your run**, with your `contents: write` token :
@@ -207,3 +217,7 @@ uses: LeoShivas/GitOps/.github/workflows/reusable-rebase-downstream-branches.yml
 ```
 
 Do not reference `@main`.
+
+### Moving from v1 to v2
+
+`v2` reports a conflict on the pull request instead of failing the run, and skips branches whose pull request is closed. Both need the `pull-requests` permission, which a `v1` caller does not grant, so a `v1` caller pointed at `v2` fails at startup. Add `pull-requests: write` to the caller's `permissions:` block and change `@v1` to `@v2` in the same commit. `v1` stays where it is.

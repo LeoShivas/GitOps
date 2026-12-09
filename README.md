@@ -70,17 +70,17 @@ This workflow keeps a git-flow style branch tree linear. Whenever a long lived b
 * A push on the production branch (`main` by default) rebases the release and hotfix branches, and the integration branch (`develop` by default). It then cascades and rebases the feature branches onto the integration branch, which has just moved too.
 * A push on the integration branch rebases the feature branches.
 
-Each branch is rebased in its own matrix job, with `fail-fast` disabled. A branch whose rebase ends in a conflict is left untouched and reported as a workflow warning on a red job, the other branches are still processed. A branch that holds no commit of its own on top of the base is left untouched too, except the integration branch, which is then fast forwarded to the production branch so that a hotfix always reaches it.
+Each branch is rebased in its own matrix job, with `fail-fast` disabled. A branch whose rebase ends in a conflict is left untouched and reported as a workflow warning on a green job, plus one comment on its open pull request that is not repeated until the branch changes; the other branches are still processed. A branch whose pull request is closed at its current tip is skipped. A branch that holds no commit of its own on top of the base is left untouched too, except the integration branch, which is then fast forwarded to the production branch so that a hotfix always reaches it.
 
 Calling it takes one job :
 
 ```yaml
 jobs:
   rebase:
-    uses: LeoShivas/GitOps/.github/workflows/reusable-rebase-downstream-branches.yml@v1
+    uses: LeoShivas/GitOps/.github/workflows/reusable-rebase-downstream-branches.yml@v2
 ```
 
-The calling workflow must declare `permissions: contents: write`. The complete caller example, the inputs, the secret, the requirements on the calling repository and the security model are all in the [companion documentation](.github/workflows/reusable-rebase-downstream-branches.md).
+The calling workflow must declare `permissions: contents: write` and `pull-requests: write`. The complete caller example, the inputs, the secret, the requirements on the calling repository and the security model are all in the [companion documentation](.github/workflows/reusable-rebase-downstream-branches.md).
 
 ## Secrets creation
 By following the [official GitHub documentation](https://docs.github.com/en/actions/security-guides/using-secrets-in-github-actions#creating-secrets-for-an-environment), create the following secrets :
